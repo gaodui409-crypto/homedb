@@ -11,7 +11,7 @@ import {
   MAX_GROUPS,
   bookmarkSchema,
   importNavDataSchema,
-  mergeNavGroups,
+  mergeNavGroupsWithStats,
   normalizeHttpUrl,
   normalizeImportData,
   salvageNavData,
@@ -1183,9 +1183,12 @@ export function useNavStore() {
           }))
         )
         setGroups(ordered)
-      } else {
-        setGroups((prev) => mergeNavGroups(prev, normalizedGroups))
+        return
       }
+
+      const { groups: mergedGroups, stats } = mergeNavGroupsWithStats(groupsRef.current, normalizedGroups)
+      setGroups(mergedGroups)
+      return stats
     },
     [setGroups]
   )

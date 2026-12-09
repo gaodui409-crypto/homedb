@@ -890,7 +890,7 @@ export function NavApp() {
             fileName={modal.fileName}
             onImport={(mode) => {
               setUndoState(null)
-              store.importData(modal.data, mode)
+              return store.importData(modal.data, mode)
             }}
             onClose={() => setModal({ type: 'none' })}
           />

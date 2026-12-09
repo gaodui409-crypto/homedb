@@ -178,12 +178,23 @@ export function normalizeImportData(
   })
 }
 
-export function mergeNavGroups(existing: Group[], incoming: Group[]): Group[] {
+export interface MergeImportStats {
+  addedGroups: number
+  addedBookmarks: number
+  skippedGroups: number
+  skippedBookmarks: number
+}
+
+export function mergeNavGroupsWithStats(
+  existing: Group[],
+  incoming: Group[]
+): { groups: Group[]; stats: MergeImportStats } {
+  const stats = { addedGroups: 0, addedBookmarks: 0, skippedGroups: 0, skippedBookmarks: 0 }
   const sortedExisting = [...existing].sort((a, b) => a.order - b.order)
   const sortedIncoming = [...incoming].sort((a, b) => a.order - b.order)
   const usedBookmarkIds = new Set<string>()
 
-  const merged: Group[] = sortedExisting.slice(0, MAX_GROUPS).map((group) => {
+  const merged: Group[] = sortedExisting.slice(0, MAX_GROUPS).map((group, order) => {
     const sortedBookmarks = [...group.bookmarks]
       .sort((a, b) => a.order - b.order)
       .slice(0, MAX_BOOKMARKS_PER_GROUP)
@@ -193,46 +204,41 @@ export function mergeNavGroups(existing: Group[], incoming: Group[]): Group[] {
       })
     return {
       ...group,
+      order,
       bookmarks: sortedBookmarks,
     }
   })
 
   for (const incGroup of sortedIncoming) {
-    const incomingBookmarks = [...incGroup.bookmarks]
-      .sort((a, b) => a.order - b.order)
-      .filter((bm) => {
-        if (usedBookmarkIds.has(bm.id)) return false
-        return true
-      })
-
-    const targetIndex = merged.findIndex((g) => g.id === incGroup.id)
-    if (targetIndex !== -1) {
-      const current = merged[targetIndex]
-      const capacity = Math.max(0, MAX_BOOKMARKS_PER_GROUP - current.bookmarks.length)
-      const accepted = incomingBookmarks.slice(0, capacity)
-      for (const bm of accepted) usedBookmarkIds.add(bm.id)
-      const combined = [...current.bookmarks, ...accepted].map((bm, idx) => ({
-        ...bm,
-        order: idx,
-      }))
-      merged[targetIndex] = {
-        ...current,
-        bookmarks: combined,
+    let target = merged.find((group) => group.id === incGroup.id)
+    if (!target) {
+      if (merged.length < MAX_GROUPS) {
+        target = { ...incGroup, order: merged.length, bookmarks: [] }
+        merged.push(target)
+        stats.addedGroups += 1
+      } else {
+        stats.skippedGroups += 1
       }
-    } else if (merged.length < MAX_GROUPS) {
-      const accepted = incomingBookmarks.slice(0, MAX_BOOKMARKS_PER_GROUP)
-      for (const bm of accepted) usedBookmarkIds.add(bm.id)
-      merged.push({
-        ...incGroup,
-        bookmarks: accepted.map((bm, idx) => ({ ...bm, order: idx })),
-      })
+    }
+
+    const incomingBookmarks = [...incGroup.bookmarks].sort((first, second) => first.order - second.order)
+    for (const bookmark of incomingBookmarks) {
+      if (usedBookmarkIds.has(bookmark.id)) continue
+      if (!target || target.bookmarks.length >= MAX_BOOKMARKS_PER_GROUP) {
+        stats.skippedBookmarks += 1
+        continue
+      }
+      target.bookmarks.push({ ...bookmark, order: target.bookmarks.length })
+      usedBookmarkIds.add(bookmark.id)
+      stats.addedBookmarks += 1
     }
   }
 
-  return merged.map((group, index) => ({
-    ...group,
-    order: index,
-  }))
+  return { groups: merged, stats }
+}
+
+export function mergeNavGroups(existing: Group[], incoming: Group[]): Group[] {
+  return mergeNavGroupsWithStats(existing, incoming).groups
 }
 
 function fallbackBookmarkName(url: string): string {

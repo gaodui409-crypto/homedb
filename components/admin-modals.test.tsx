@@ -3,7 +3,8 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { loadStoredGroups } from '@/lib/storage'
+import { MAX_GROUPS } from '@/lib/nav-schema'
+import { loadStoredGroups, STORAGE_KEY } from '@/lib/storage'
 import { useNavStore } from '@/lib/use-nav-store'
 import {
   BackgroundModal,
@@ -203,7 +204,10 @@ describe('BackgroundModal, GroupModal, and ImportModeModal', () => {
   it('creates a group via Ctrl+Enter and dispatches import modes', async () => {
     const user = userEvent.setup()
     const onSaveGroup = vi.fn()
-    const onImport = vi.fn()
+    const closeImport = vi.fn()
+    const onImport = vi.fn().mockReturnValue({
+      addedGroups: 1, addedBookmarks: 2, skippedGroups: 0, skippedBookmarks: 0,
+    })
 
     render(<GroupModal state={{}} onSave={onSaveGroup} onClose={vi.fn()} />)
     const groupName = screen.getByLabelText('名称')
@@ -212,8 +216,73 @@ describe('BackgroundModal, GroupModal, and ImportModeModal', () => {
     expect(onSaveGroup).toHaveBeenCalledWith('开发文档', '#3B82F6')
 
     cleanup()
-    render(<ImportModeModal fileName="mininav-export.json" onImport={onImport} onClose={vi.fn()} />)
+    render(<ImportModeModal fileName="mininav-export.json" onImport={onImport} onClose={closeImport} />)
     await user.click(screen.getByRole('button', { name: '合并保留' }))
     expect(onImport).toHaveBeenCalledWith('merge')
+    expect(closeImport).toHaveBeenCalledOnce()
+  })
+
+  it.each([[1, 0], [0, 2]])('reports a fully skipped merge of %i groups and %i bookmarks', async (skippedGroups, skippedBookmarks) => {
+    const user = userEvent.setup()
+    const onImport = () => ({ addedGroups: 0, addedBookmarks: 0, skippedGroups, skippedBookmarks })
+    render(<ImportModeModal fileName="backup.json" onImport={onImport} onClose={vi.fn()} />)
+
+    await user.click(screen.getByRole('button', { name: '合并保留' }))
+
+    const feedback = screen.getByRole('status').textContent
+    expect(feedback).toContain('已新增 0 个分组、0 条书签')
+    expect(feedback).toContain(`因达到上限，${skippedGroups} 个分组、${skippedBookmarks} 条书签未导入`)
+  })
+
+  it('keeps the actual merge counts visible until dismissed and persists only the items that fit', async () => {
+    const user = userEvent.setup()
+    const existing = Array.from({ length: MAX_GROUPS - 1 }, (_, order) => ({
+      ...groups[0], id: `existing-${order}`, order,
+    }))
+    const bookmark = {
+      id: 'kept', name: 'Kept', url: 'https://example.test/', order: 0,
+      pinned: true, clicks: 3, icon: 'builtin:server', note: '测试备注',
+    }
+    const backup = {
+      groups: [
+        { id: 'fits', name: 'Fits', collapsed: true, bookmarks: [bookmark] },
+        { id: 'over', name: 'Over', bookmarks: [{ ...bookmark, id: 'skip-1' }, { ...bookmark, id: 'skip-2' }] },
+      ],
+    }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ groups: existing }))
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ groups: [] }), {
+      headers: { 'X-Nav-Data-Source': 'disabled' },
+    })))
+
+    try {
+      const { result } = renderHook(() => useNavStore())
+      await waitFor(() => expect(result.current.syncMode).toBe('local'))
+      const onClose = vi.fn()
+      render(
+        <ImportModeModal
+          fileName="backup.json"
+          onImport={(mode) => result.current.importData(backup, mode)}
+          onClose={onClose}
+        />
+      )
+
+      await user.click(screen.getByRole('button', { name: '合并保留' }))
+
+      const feedback = screen.getByRole('status').textContent
+      expect(feedback).toContain('已新增 1 个分组、1 条书签')
+      expect(feedback).toContain('因达到上限，1 个分组、2 条书签未导入')
+      expect(onClose).not.toHaveBeenCalled()
+      expect(screen.queryByRole('button', { name: '合并保留' })).toBeNull()
+      const saved = loadStoredGroups()
+      expect(saved.status).toBe('valid')
+      expect(saved.groups).toHaveLength(MAX_GROUPS)
+      expect(saved.groups.at(-1)).toMatchObject({ id: 'fits', collapsed: true, bookmarks: [bookmark] })
+
+      await user.keyboard('{Enter}')
+      expect(onClose).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllGlobals()
+      localStorage.clear()
+    }
   })
 })

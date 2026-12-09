@@ -10,6 +10,7 @@ import {
   MAX_URL_LENGTH,
   bookmarkSchema,
   normalizeHttpUrl,
+  type MergeImportStats,
 } from '@/lib/nav-schema'
 import { FaviconImage } from '@/components/favicon-image'
 import { BUILTIN_ICONS, BUILTIN_ICON_PREFIX, isBuiltinIcon } from '@/components/builtin-icons'
@@ -623,13 +624,45 @@ export function GroupModal(props: GroupModalProps) {
 
 // ── Import Modal ─────────────────────────────────────────────────────────
 interface ImportModalProps {
-  onImport: (mode: 'overwrite' | 'merge') => void
+  onImport: (mode: 'overwrite' | 'merge') => MergeImportStats | undefined
   onClose: () => void
   fileName: string
 }
 
 function ImportModeModalBody({ onImport, onClose, fileName }: ImportModalProps) {
   const requestClose = useModalDismiss(onClose)
+  const [summary, setSummary] = useState<MergeImportStats | null>(null)
+  const summaryId = useId()
+
+  if (summary) {
+    return (
+      <div className="flex flex-col gap-4">
+        <div id={summaryId} role="status" className="space-y-1 text-sm">
+          <p>已新增 {summary.addedGroups} 个分组、{summary.addedBookmarks} 条书签。</p>
+          <p>因达到上限，{summary.skippedGroups} 个分组、{summary.skippedBookmarks} 条书签未导入。</p>
+        </div>
+        <button
+          type="button"
+          autoFocus
+          aria-describedby={summaryId}
+          onClick={requestClose}
+          className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 transition-opacity"
+        >
+          知道了
+        </button>
+      </div>
+    )
+  }
+
+  const handleMerge = () => {
+    const stats = onImport('merge')
+    if (stats && (stats.skippedGroups > 0 || stats.skippedBookmarks > 0)) {
+      setSummary(stats)
+    } else {
+      requestClose()
+    }
+  }
+
   return (
     <div className="flex flex-col gap-4">
       <p className="text-sm text-muted-foreground">
@@ -649,7 +682,7 @@ function ImportModeModalBody({ onImport, onClose, fileName }: ImportModalProps) 
         <button
           type="button"
           autoFocus
-          onClick={() => { onImport('merge'); requestClose() }}
+          onClick={handleMerge}
           className="flex-1 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 transition-opacity"
         >
           合并保留

@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_DATA } from './default-data'
 import {
+  MAX_BOOKMARKS_PER_GROUP,
+  MAX_GROUPS,
   importNavDataSchema,
   mergeNavGroups,
+  mergeNavGroupsWithStats,
   navDataSchema,
   normalizeHttpUrl,
   normalizeImportData,
@@ -192,6 +195,59 @@ describe('navigation schemas and import normalization', () => {
 })
 
 describe('mergeNavGroups', () => {
+  function makeBookmark(order: number) {
+    return { id: `b-${order}`, name: `Bookmark ${order}`, url: `https://example.test/${order}`, order }
+  }
+
+  function makeGroup(order: number, bookmarks: Group['bookmarks'] = []): Group {
+    return { id: `g-${order}`, name: `Group ${order}`, order, color: '#3B82F6', bookmarks }
+  }
+
+  it.each([0, 1])('reports group overflow with %i free slots and still merges matching groups', (freeSlots) => {
+    const existing = Array.from({ length: MAX_GROUPS - freeSlots }, (_, order) => makeGroup(order))
+    existing[0].bookmarks = [makeBookmark(0)]
+    const firstNew = makeGroup(MAX_GROUPS, [makeBookmark(1)])
+    const secondNew = makeGroup(MAX_GROUPS + 1, [makeBookmark(0), makeBookmark(2), makeBookmark(3)])
+    const matching = { ...makeGroup(0, [makeBookmark(4)]), order: MAX_GROUPS + 2 }
+
+    const { groups, stats } = mergeNavGroupsWithStats(existing, [secondNew, matching, firstNew])
+
+    expect(stats).toEqual({
+      addedGroups: freeSlots,
+      addedBookmarks: freeSlots + 1,
+      skippedGroups: 2 - freeSlots,
+      skippedBookmarks: 3 - freeSlots,
+    })
+    const expected = freeSlots === 0 ? existing : [...existing, firstNew]
+    expect(groups.map((group) => group.id)).toEqual(expected.map((group) => group.id))
+    expect(groups[0].bookmarks.map((bookmark) => bookmark.id)).toEqual(['b-0', 'b-4'])
+    expect(existing[0].bookmarks).toEqual([makeBookmark(0)])
+  })
+
+  it.each([0, 1])('reports bookmark overflow with %i free slots without counting duplicate IDs', (freeSlots) => {
+    const existing = Array.from({ length: MAX_BOOKMARKS_PER_GROUP - freeSlots }, (_, order) =>
+      makeBookmark(order)
+    )
+    const firstNew = makeBookmark(MAX_BOOKMARKS_PER_GROUP)
+    const secondNew = makeBookmark(MAX_BOOKMARKS_PER_GROUP + 1)
+
+    const { groups, stats } = mergeNavGroupsWithStats(
+      [makeGroup(0, existing)],
+      [makeGroup(0, [secondNew, existing[0], firstNew])]
+    )
+
+    expect(stats).toEqual({
+      addedGroups: 0,
+      addedBookmarks: freeSlots,
+      skippedGroups: 0,
+      skippedBookmarks: 2 - freeSlots,
+    })
+    const expected = freeSlots === 0 ? existing : [...existing, firstNew]
+    expect(groups[0].bookmarks.map((bookmark) => bookmark.id)).toEqual(
+      expected.map((bookmark) => bookmark.id)
+    )
+  })
+
   it('merges by group ID, preserves manual ordering, and re-indexes monotonic orders without collisions', () => {
     const existing: Group[] = [
       {
