@@ -1,11 +1,12 @@
 import { NextRequest } from 'next/server'
-import { get, put } from '@vercel/blob'
+import { get, head, put } from '@vercel/blob'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createToken } from '@/lib/auth-token'
 import { DEFAULT_DATA } from '@/lib/default-data'
 
 vi.mock('@vercel/blob', () => ({
   get: vi.fn(),
+  head: vi.fn(),
   put: vi.fn(),
 }))
 
@@ -216,5 +217,120 @@ describe('/api/data cloud behavior', () => {
         allowOverwrite: false,
       })
     )
+  })
+
+  it('resolves weak ETags via head() and sets Cache-Control: no-store', async () => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ groups: DEFAULT_DATA })))
+        controller.close()
+      },
+    })
+    vi.mocked(get).mockResolvedValueOnce({
+      statusCode: 200,
+      stream,
+      blob: { etag: 'W/"etag-v1"', url: 'https://example.blob/nav-data.json' },
+    } as never)
+    vi.mocked(head).mockResolvedValueOnce({ etag: '"etag-v1"' } as never)
+
+    const getRes = await GET(authorizedRequest())
+    expect(getRes.status).toBe(200)
+    expect(getRes.headers.get('Cache-Control')).toBe('no-store')
+    expect(getRes.headers.get('X-Nav-Data-Etag')).toBe('"etag-v1"')
+
+    // Client carrying a legacy weak ETag can still save cleanly after head() verification
+    vi.mocked(head).mockResolvedValueOnce({ etag: '"etag-v1"' } as never)
+    vi.mocked(put).mockResolvedValueOnce({
+      url: 'https://example.blob/nav-data.json',
+      etag: '"etag-v2"',
+    } as never)
+
+    const postRes = await POST(
+      authorizedRequest('POST', { groups: DEFAULT_DATA }, { 'If-Match': 'W/"etag-v1"' })
+    )
+    expect(postRes.status).toBe(200)
+    expect(postRes.headers.get('Cache-Control')).toBe('no-store')
+    expect(postRes.headers.get('X-Nav-Data-Etag')).toBe('"etag-v2"')
+    expect(put).toHaveBeenCalledWith(
+      'nav-data.json',
+      expect.any(String),
+      expect.objectContaining({
+        allowOverwrite: true,
+        ifMatch: '"etag-v1"',
+      })
+    )
+  })
+
+  it('allows consecutive saves when put() omits etag and falls back to sha256 without passing sha256 to Vercel Blob ifMatch', async () => {
+    const firstPayload = { groups: DEFAULT_DATA }
+    const serializedFirst = JSON.stringify(firstPayload)
+
+    // First POST: put() and head() both omit etag -> returns sha256 fallback ETag
+    vi.mocked(put).mockResolvedValueOnce({
+      url: 'https://example.blob/nav-data.json',
+    } as never)
+    vi.mocked(head).mockRejectedValueOnce(new Error('head unavailable'))
+
+    const firstRes = await POST(
+      authorizedRequest('POST', firstPayload, { 'If-Match': '"etag-v0"' })
+    )
+    expect(firstRes.status).toBe(200)
+    const firstEtag = firstRes.headers.get('X-Nav-Data-Etag')
+    expect(firstEtag).toMatch(/^sha256:/)
+
+    // Second POST using the sha256 fallback ETag: current blob has a real ETag '"etag-v1"'
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(serializedFirst))
+        controller.close()
+      },
+    })
+    vi.mocked(get).mockResolvedValueOnce({
+      statusCode: 200,
+      stream,
+      blob: { etag: '"etag-v1"', url: 'https://example.blob/nav-data.json' },
+    } as never)
+    vi.mocked(put).mockResolvedValueOnce({
+      url: 'https://example.blob/nav-data.json',
+      etag: '"etag-v2"',
+    } as never)
+
+    const secondRes = await POST(
+      authorizedRequest('POST', { groups: [] }, { 'If-Match': firstEtag! })
+    )
+    expect(secondRes.status).toBe(200)
+    expect(secondRes.headers.get('X-Nav-Data-Etag')).toBe('"etag-v2"')
+    expect(put).toHaveBeenLastCalledWith(
+      'nav-data.json',
+      expect.any(String),
+      expect.objectContaining({
+        allowOverwrite: true,
+        ifMatch: '"etag-v1"',
+      })
+    )
+
+    // And if current blob also has no real ETag, put() is called without synthetic sha256 ifMatch
+    const streamNoEtag = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(serializedFirst))
+        controller.close()
+      },
+    })
+    vi.mocked(get).mockResolvedValueOnce({
+      statusCode: 200,
+      stream: streamNoEtag,
+    } as never)
+    vi.mocked(head).mockRejectedValueOnce(new Error('head unavailable'))
+    vi.mocked(put).mockResolvedValueOnce({
+      url: 'https://example.blob/nav-data.json',
+    } as never)
+    vi.mocked(head).mockRejectedValueOnce(new Error('head unavailable'))
+
+    const thirdRes = await POST(
+      authorizedRequest('POST', { groups: [] }, { 'If-Match': firstEtag! })
+    )
+    expect(thirdRes.status).toBe(200)
+    const lastPutOptions = vi.mocked(put).mock.calls.at(-1)?.[2]
+    expect(lastPutOptions?.ifMatch).toBeUndefined()
   })
 })

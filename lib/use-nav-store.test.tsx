@@ -12,6 +12,7 @@ const syntheticBlob = vi.hoisted(() => ({
   raw: null as string | null,
   etagCounter: 0,
   etag: '',
+  omitPutEtag: false,
   writes: [] as Array<{ groups: Group[]; etag: string }>,
 }))
 
@@ -22,6 +23,15 @@ vi.mock('@vercel/blob', () => ({
       statusCode: 200,
       stream: new Response(syntheticBlob.raw).body,
       blob: { etag: syntheticBlob.etag },
+    }
+  }),
+  head: vi.fn(async () => {
+    if (syntheticBlob.raw === null) {
+      throw Object.assign(new Error('Blob not found'), { name: 'BlobNotFoundError' })
+    }
+    return {
+      url: 'https://synthetic.invalid/nav-data.json',
+      etag: syntheticBlob.omitPutEtag ? '' : syntheticBlob.etag,
     }
   }),
   put: vi.fn(
@@ -49,7 +59,7 @@ vi.mock('@vercel/blob', () => ({
       })
       return {
         url: 'https://synthetic.invalid/nav-data.json',
-        etag: syntheticBlob.etag,
+        etag: syntheticBlob.omitPutEtag ? undefined : syntheticBlob.etag,
       }
     }
   ),
@@ -93,6 +103,7 @@ describe('useNavStore', () => {
   beforeEach(() => {
     localStorage.clear()
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ groups: sampleGroups }))
+    syntheticBlob.omitPutEtag = false
   })
 
   afterEach(() => {
@@ -724,5 +735,129 @@ describe('useNavStore', () => {
         (b) => b.name === 'Conflicting local bookmark'
       )
     ).toBe(true)
+  })
+
+  it('automatically rebases structural edits when remote cloud only changed clicks or collapse state', async () => {
+    localStorage.clear()
+    syntheticBlob.etagCounter = 1
+    syntheticBlob.etag = 'etag-v1'
+    syntheticBlob.raw = JSON.stringify({
+      groups: [
+        {
+          id: 'group',
+          name: 'Tools',
+          order: 0,
+          color: '#3B82F6',
+          bookmarks: [
+            { id: 'original', name: 'Original', url: 'https://example.test/', order: 0, clicks: 1 },
+          ],
+        },
+      ],
+    })
+    syntheticBlob.writes = []
+
+    vi.stubEnv('NAV_PASSWORD', '')
+    vi.stubEnv('BLOB_READ_WRITE_TOKEN', 'synthetic-mock-token-no-network')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, options: RequestInit = {}) => {
+        const request = new Request('http://review.test/api/data', options)
+        return options.method === 'POST'
+          ? POST(request as never)
+          : GET(request as never)
+      })
+    )
+
+    const pcTab = renderHook(() => useNavStore())
+    await waitFor(() => expect(pcTab.result.current.syncMode).toBe('cloud'))
+
+    const phoneTab = renderHook(() => useNavStore())
+    await waitFor(() => expect(phoneTab.result.current.syncMode).toBe('cloud'))
+
+    // Phone only clicks an existing bookmark -> cloud ETag advances to etag-v2 with no structural edit
+    act(() => {
+      phoneTab.result.current.recordClick('original')
+      phoneTab.result.current.recordClick('original')
+    })
+    await waitFor(() => expect(syntheticBlob.writes).toHaveLength(1))
+
+    // Stale PC tab adds two websites consecutively -> must auto-rebase without false 412 conflict
+    act(() => {
+      pcTab.result.current.addBookmark('group', 'AI模型检测', 'https://modeldial.com')
+    })
+    await waitFor(() => expect(syntheticBlob.writes).toHaveLength(2))
+
+    act(() => {
+      pcTab.result.current.addBookmark('group', '模型指纹检测', 'https://lm.ikale.io')
+    })
+    await waitFor(() => expect(syntheticBlob.writes).toHaveLength(3))
+
+    expect(pcTab.result.current.syncError).toBeNull()
+    expect(pcTab.result.current.syncNotice).toBeNull()
+
+    const cloudBookmarks = (JSON.parse(syntheticBlob.raw!) as { groups: Group[] })
+      .groups[0].bookmarks
+    expect(cloudBookmarks.map((b) => b.name)).toEqual([
+      'Original',
+      'AI模型检测',
+      '模型指纹检测',
+    ])
+    // Phone's +2 clicks survived alongside PC's 2 newly added bookmarks
+    expect(cloudBookmarks[0].clicks).toBe(3)
+  })
+
+  it('allows adding two websites consecutively even when Blob put() omits etag and falls back to sha256', async () => {
+    localStorage.clear()
+    syntheticBlob.etagCounter = 1
+    syntheticBlob.etag = 'etag-v1'
+    syntheticBlob.omitPutEtag = true
+    syntheticBlob.raw = JSON.stringify({
+      groups: [
+        {
+          id: 'group',
+          name: 'Tools',
+          order: 0,
+          color: '#3B82F6',
+          bookmarks: [
+            { id: 'original', name: 'Original', url: 'https://example.test/', order: 0 },
+          ],
+        },
+      ],
+    })
+    syntheticBlob.writes = []
+
+    vi.stubEnv('NAV_PASSWORD', '')
+    vi.stubEnv('BLOB_READ_WRITE_TOKEN', 'synthetic-mock-token-no-network')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, options: RequestInit = {}) => {
+        const request = new Request('http://review.test/api/data', options)
+        return options.method === 'POST'
+          ? POST(request as never)
+          : GET(request as never)
+      })
+    )
+
+    const { result } = renderHook(() => useNavStore())
+    await waitFor(() => expect(result.current.syncMode).toBe('cloud'))
+
+    act(() => {
+      result.current.addBookmark('group', 'AI模型检测', 'https://modeldial.com')
+    })
+    await waitFor(() => expect(syntheticBlob.writes).toHaveLength(1))
+
+    act(() => {
+      result.current.addBookmark('group', '模型指纹检测', 'https://lm.ikale.io')
+    })
+    await waitFor(() => expect(syntheticBlob.writes).toHaveLength(2))
+
+    expect(result.current.syncError).toBeNull()
+    const cloudBookmarks = (JSON.parse(syntheticBlob.raw!) as { groups: Group[] })
+      .groups[0].bookmarks
+    expect(cloudBookmarks.map((b) => b.name)).toEqual([
+      'Original',
+      'AI模型检测',
+      '模型指纹检测',
+    ])
   })
 })

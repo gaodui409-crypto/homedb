@@ -32,6 +32,7 @@ import {
   setToken,
 } from './storage'
 import {
+  CLOUD_ETAG_KEY,
   CLOUD_MISSING_SENTINEL,
   decideInitialSync,
   getStoredCloudEtag,
@@ -58,6 +59,7 @@ type CloudBaseline =
 
 const DATA_ETAG_HEADER = 'X-Nav-Data-Etag'
 const MAX_CONFLICT_RETRIES = 3
+const VISIBILITY_REFRESH_INTERVAL_MS = 5000
 
 function loadInitialCloudBaseline(): CloudBaseline {
   const stored = getStoredCloudEtag(getBrowserStorage())
@@ -141,6 +143,115 @@ function applyCollapseOverrides(
   return { groups: applied ? nextGroups : groups, applied }
 }
 
+function hasStructuralDifference(a: Group[], b: Group[]): boolean {
+  if (a.length !== b.length) return true
+  for (let i = 0; i < a.length; i += 1) {
+    const ga = a[i]
+    const gb = b[i]
+    if (
+      ga.id !== gb.id ||
+      ga.name !== gb.name ||
+      ga.order !== gb.order ||
+      ga.color !== gb.color ||
+      ga.bookmarks.length !== gb.bookmarks.length
+    ) {
+      return true
+    }
+    for (let j = 0; j < ga.bookmarks.length; j += 1) {
+      const ba = ga.bookmarks[j]
+      const bb = gb.bookmarks[j]
+      if (
+        ba.id !== bb.id ||
+        ba.name !== bb.name ||
+        ba.url !== bb.url ||
+        ba.order !== bb.order ||
+        Boolean(ba.pinned) !== Boolean(bb.pinned) ||
+        (ba.icon ?? '') !== (bb.icon ?? '') ||
+        (ba.note ?? '') !== (bb.note ?? '')
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function areNavDatasetsEqual(a: Group[], b: Group[]): boolean {
+  if (hasStructuralDifference(a, b)) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const ga = a[i]
+    const gb = b[i]
+    if (Boolean(ga.collapsed) !== Boolean(gb.collapsed)) return false
+    for (let j = 0; j < ga.bookmarks.length; j += 1) {
+      if ((ga.bookmarks[j].clicks ?? 0) !== (gb.bookmarks[j].clicks ?? 0)) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+function mergeRemoteMetadataOntoLocal(
+  baseGroups: Group[],
+  remoteGroups: Group[],
+  localGroups: Group[],
+  localCollapses: ReadonlyMap<string, boolean>
+): Group[] {
+  const baseClicks = new Map<string, number>()
+  const baseCollapsed = new Map<string, boolean>()
+  for (const g of baseGroups) {
+    baseCollapsed.set(g.id, Boolean(g.collapsed))
+    for (const b of g.bookmarks) {
+      baseClicks.set(b.id, b.clicks ?? 0)
+    }
+  }
+
+  const remoteClicks = new Map<string, number>()
+  const remoteCollapsed = new Map<string, boolean>()
+  for (const g of remoteGroups) {
+    remoteCollapsed.set(g.id, Boolean(g.collapsed))
+    for (const b of g.bookmarks) {
+      remoteClicks.set(b.id, b.clicks ?? 0)
+    }
+  }
+
+  let changed = false
+  const merged = localGroups.map((group) => {
+    let groupChanged = false
+    let nextCollapsed = group.collapsed
+    if (
+      !localCollapses.has(group.id) &&
+      remoteCollapsed.has(group.id) &&
+      remoteCollapsed.get(group.id) !== baseCollapsed.get(group.id)
+    ) {
+      const targetCollapsed = remoteCollapsed.get(group.id)!
+      if (Boolean(group.collapsed) !== targetCollapsed) {
+        nextCollapsed = targetCollapsed
+        groupChanged = true
+      }
+    }
+
+    const nextBookmarks = group.bookmarks.map((bookmark) => {
+      const baseCount = baseClicks.get(bookmark.id)
+      const remoteCount = remoteClicks.get(bookmark.id)
+      if (baseCount === undefined || remoteCount === undefined) return bookmark
+      const remoteDelta = Math.max(0, remoteCount - baseCount)
+      if (remoteDelta === 0) return bookmark
+      const localCount = bookmark.clicks ?? 0
+      const nextCount = Math.min(MAX_CLICKS, Math.max(remoteCount, localCount + remoteDelta))
+      if (nextCount === localCount) return bookmark
+      groupChanged = true
+      return { ...bookmark, clicks: nextCount }
+    })
+
+    if (!groupChanged) return group
+    changed = true
+    return { ...group, collapsed: nextCollapsed, bookmarks: nextBookmarks }
+  })
+
+  return changed ? merged : localGroups
+}
+
 export function useNavStore() {
   const [initialGroupsState] = useState(() => loadStoredGroups())
   const [groups, setGroupsState] = useState<Group[]>(initialGroupsState.groups)
@@ -167,6 +278,8 @@ export function useNavStore() {
       hasPendingSync(getBrowserStorage())
   )
   const cloudBaselineRef = useRef<CloudBaseline>(loadInitialCloudBaseline())
+  const lastSyncedCloudGroupsRef = useRef<Group[] | null>(null)
+  const lastCloudTouchAtRef = useRef<number>(0)
   const adminModeRef = useRef(false)
   const syncErrorRef = useRef<string | null>(null)
   const syncModeRef = useRef<SyncMode>('checking')
@@ -333,9 +446,10 @@ export function useNavStore() {
 
           try {
             const attemptVersion = syncVersionRef.current
+            const sentGroups = groupsRef.current
             const sentClicks = new Map(uncommittedClicksRef.current)
             const sentCollapses = new Map(uncommittedCollapseRef.current)
-            const res = await postGroups(groupsRef.current)
+            const res = await postGroups(sentGroups)
 
             if (res.status === 401) {
               clearToken()
@@ -344,15 +458,10 @@ export function useNavStore() {
             }
 
             if (res.status === 409 || res.status === 412) {
-              if (hasUncommittedStructuralEditRef.current) {
-                setPendingSync(getBrowserStorage(), false)
-                reportError('云端已有新修改，请先导出备份再刷新', false)
-                return
-              }
-
               for (let retry = 0; retry < MAX_CONFLICT_RETRIES; retry += 1) {
                 const token = getToken()
                 const getRes = await fetch('/api/data', {
+                  cache: 'no-store',
                   headers: token ? { Authorization: `Bearer ${token}` } : {},
                 })
 
@@ -389,14 +498,96 @@ export function useNavStore() {
                     : remoteEtag
                       ? { kind: 'etag', etag: remoteEtag }
                       : { kind: 'unversioned' }
-                cloudBaselineRef.current = nextBaseline
-                persistCloudBaseline(nextBaseline)
 
-                if (hasUncommittedStructuralEditRef.current) {
-                  setPendingSync(getBrowserStorage(), false)
-                  reportError('云端已有新修改，请先导出备份再刷新', false)
+                if (areNavDatasetsEqual(recovered.groups, groupsRef.current)) {
+                  cloudBaselineRef.current = nextBaseline
+                  persistCloudBaseline(nextBaseline)
+                  lastSyncedCloudGroupsRef.current = recovered.groups
+                  lastCloudTouchAtRef.current = Date.now()
+                  consumeSyncedDeltas(
+                    new Map(uncommittedClicksRef.current),
+                    new Map(uncommittedCollapseRef.current)
+                  )
+                  markCloudClean(syncVersionRef.current)
                   return
                 }
+
+                if (hasUncommittedStructuralEditRef.current) {
+                  const baseCloudGroups = lastSyncedCloudGroupsRef.current
+                  const canAutoRebase =
+                    remoteSource === 'stored' &&
+                    baseCloudGroups !== null &&
+                    !hasStructuralDifference(baseCloudGroups, recovered.groups)
+
+                  if (!canAutoRebase) {
+                    setPendingSync(getBrowserStorage(), false)
+                    reportError('云端已有新修改，请先导出备份再刷新', false)
+                    return
+                  }
+
+                  cloudBaselineRef.current = nextBaseline
+                  persistCloudBaseline(nextBaseline)
+                  lastSyncedCloudGroupsRef.current = recovered.groups
+                  lastCloudTouchAtRef.current = Date.now()
+
+                  const mergeVersion = syncVersionRef.current
+                  const mergeClicks = new Map(uncommittedClicksRef.current)
+                  const mergeCollapses = new Map(uncommittedCollapseRef.current)
+                  const mergedGroups = mergeRemoteMetadataOntoLocal(
+                    baseCloudGroups,
+                    recovered.groups,
+                    groupsRef.current,
+                    mergeCollapses
+                  )
+
+                  localStatusRef.current = 'valid'
+                  groupsRef.current = mergedGroups
+                  saveGroupsLocal(mergedGroups)
+                  if (!unmountedRef.current) {
+                    setGroupsState(mergedGroups)
+                  }
+
+                  const retryRes = await postGroups(mergedGroups)
+                  if (retryRes.status === 401) {
+                    clearToken()
+                    reportError('登录已过期，请刷新重登', false)
+                    return
+                  }
+                  if (retryRes.status === 409 || retryRes.status === 412) {
+                    continue
+                  }
+
+                  const retryResult = (await retryRes.json()) as {
+                    success?: boolean
+                    local?: boolean
+                    error?: string
+                    etag?: string
+                  }
+                  if (!retryRes.ok || !retryResult.success) {
+                    throw new Error(retryResult.error || 'Cloud sync failed')
+                  }
+                  if (retryResult.local) {
+                    markLocalMode()
+                    return
+                  }
+
+                  const savedEtag = extractResponseEtag(retryRes, retryResult)
+                  if (savedEtag) {
+                    const savedBaseline: CloudBaseline = { kind: 'etag', etag: savedEtag }
+                    cloudBaselineRef.current = savedBaseline
+                    persistCloudBaseline(savedBaseline)
+                  }
+                  lastSyncedCloudGroupsRef.current = mergedGroups
+                  lastCloudTouchAtRef.current = Date.now()
+                  consumeSyncedDeltas(mergeClicks, mergeCollapses)
+                  markCloudClean(mergeVersion)
+                  return
+                }
+
+                cloudBaselineRef.current = nextBaseline
+                persistCloudBaseline(nextBaseline)
+                lastSyncedCloudGroupsRef.current = recovered.groups
+                lastCloudTouchAtRef.current = Date.now()
 
                 const mergeVersion = syncVersionRef.current
                 const mergeClicks = new Map(uncommittedClicksRef.current)
@@ -452,6 +643,8 @@ export function useNavStore() {
                   cloudBaselineRef.current = savedBaseline
                   persistCloudBaseline(savedBaseline)
                 }
+                lastSyncedCloudGroupsRef.current = mergedGroups
+                lastCloudTouchAtRef.current = Date.now()
                 consumeSyncedDeltas(mergeClicks, mergeCollapses)
                 markCloudClean(mergeVersion)
                 return
@@ -483,6 +676,8 @@ export function useNavStore() {
               cloudBaselineRef.current = savedBaseline
               persistCloudBaseline(savedBaseline)
             }
+            lastSyncedCloudGroupsRef.current = sentGroups
+            lastCloudTouchAtRef.current = Date.now()
             consumeSyncedDeltas(sentClicks, sentCollapses)
             markCloudClean(attemptVersion)
           } catch {
@@ -507,6 +702,7 @@ export function useNavStore() {
     try {
       const token = getToken()
       const res = await fetch('/api/data', {
+        cache: 'no-store',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
 
@@ -597,6 +793,17 @@ export function useNavStore() {
       pendingCollapseRef.current.clear()
 
       if (action === 'upload-local') {
+        if (source === 'stored' && areNavDatasetsEqual(recovered.groups, groupsRef.current)) {
+          cloudBaselineRef.current = remoteBaseline
+          persistCloudBaseline(remoteBaseline)
+          lastSyncedCloudGroupsRef.current = recovered.groups
+          lastCloudTouchAtRef.current = Date.now()
+          hasUncommittedStructuralEditRef.current = false
+          uncommittedClicksRef.current.clear()
+          uncommittedCollapseRef.current.clear()
+          setPendingSync(getBrowserStorage(), false)
+          return
+        }
         if (source === 'missing') {
           cloudBaselineRef.current = { kind: 'missing' }
           persistCloudBaseline({ kind: 'missing' })
@@ -619,6 +826,8 @@ export function useNavStore() {
       } else if (action === 'use-cloud') {
         cloudBaselineRef.current = remoteBaseline
         persistCloudBaseline(remoteBaseline)
+        lastSyncedCloudGroupsRef.current = recovered.groups
+        lastCloudTouchAtRef.current = Date.now()
         hasUncommittedStructuralEditRef.current = false
         uncommittedClicksRef.current.clear()
         uncommittedCollapseRef.current.clear()
@@ -665,6 +874,81 @@ export function useNavStore() {
       void loadFromCloud()
     })
   }, [loadFromCloud])
+
+  const isCleanForBackgroundRefresh = useCallback(() => {
+    return (
+      initialCloudResolvedRef.current &&
+      syncModeRef.current === 'cloud' &&
+      !hasUncommittedStructuralEditRef.current &&
+      uncommittedClicksRef.current.size === 0 &&
+      uncommittedCollapseRef.current.size === 0 &&
+      syncTimeoutRef.current === null &&
+      activeSyncCountRef.current === 0
+    )
+  }, [])
+
+  const refreshFromCloudIfClean = useCallback(async () => {
+    if (!isCleanForBackgroundRefresh()) return
+    try {
+      const token = getToken()
+      const res = await fetch('/api/data', {
+        cache: 'no-store',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+      if (!res.ok || !isCleanForBackgroundRefresh()) return
+
+      const source = res.headers.get('X-Nav-Data-Source') as CloudDataSource | null
+      if (source !== 'stored') return
+
+      const rawJson = (await res.json()) as { etag?: unknown }
+      const recovered = salvageNavData(rawJson)
+      if (!recovered || !isCleanForBackgroundRefresh()) return
+
+      const remoteEtag = extractResponseEtag(res, rawJson)
+      const remoteBaseline: CloudBaseline = remoteEtag
+        ? { kind: 'etag', etag: remoteEtag }
+        : { kind: 'unversioned' }
+
+      cloudBaselineRef.current = remoteBaseline
+      persistCloudBaseline(remoteBaseline)
+      lastSyncedCloudGroupsRef.current = recovered.groups
+      lastCloudTouchAtRef.current = Date.now()
+
+      if (!areNavDatasetsEqual(recovered.groups, groupsRef.current)) {
+        localStatusRef.current = 'valid'
+        groupsRef.current = recovered.groups
+        saveGroupsLocal(recovered.groups)
+        if (!unmountedRef.current) {
+          setGroupsState(recovered.groups)
+        }
+      }
+    } catch {
+      // Background refresh is best-effort; avoid interrupting active browsing
+    }
+  }, [isCleanForBackgroundRefresh])
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return
+      if (Date.now() - lastCloudTouchAtRef.current < VISIBILITY_REFRESH_INTERVAL_MS) return
+      void refreshFromCloudIfClean()
+    }
+
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== CLOUD_ETAG_KEY) return
+      if (!isCleanForBackgroundRefresh() || hasPendingSync(getBrowserStorage())) return
+      void refreshFromCloudIfClean()
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    window.addEventListener('storage', handleStorage)
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+      window.removeEventListener('storage', handleStorage)
+    }
+  }, [isCleanForBackgroundRefresh, refreshFromCloudIfClean])
 
   const retrySyncToCloud = useCallback(() => {
     if (!initialCloudResolvedRef.current) {
